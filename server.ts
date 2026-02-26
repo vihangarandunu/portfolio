@@ -1,8 +1,9 @@
 import express from "express";
 import { createServer as createViteServer } from "vite";
-import db from "./src/db/index.js";
+import pool, { initDb } from "./src/db/index.js";
 
 async function startServer() {
+  await initDb();
   const app = express();
   const PORT = 3000;
 
@@ -23,66 +24,92 @@ async function startServer() {
   };
 
   // API Routes
-  app.get("/api/profile", (req, res) => {
-    const profile = db.prepare("SELECT * FROM profile WHERE id = 1").get();
-    res.json(profile);
+  app.get("/api/profile", async (req, res) => {
+    try {
+      const result = await pool.query("SELECT * FROM profile WHERE id = 1");
+      res.json(result.rows[0]);
+    } catch (e) {
+      res.status(500).json({ error: "Internal Server Error" });
+    }
   });
 
-  app.put("/api/profile", adminAuth, (req, res) => {
+  app.put("/api/profile", adminAuth, async (req, res) => {
     const { name, title, about, email, phone, linkedin, github } = req.body;
-    db.prepare(
-      `
-      UPDATE profile SET name = ?, title = ?, about = ?, email = ?, phone = ?, linkedin = ?, github = ? WHERE id = 1
-    `,
-    ).run(name, title, about, email, phone, linkedin, github);
-    res.json({ success: true });
+    try {
+      await pool.query(
+        `
+        UPDATE profile SET name = $1, title = $2, about = $3, email = $4, phone = $5, linkedin = $6, github = $7 WHERE id = 1
+      `,
+        [name, title, about, email, phone, linkedin, github]
+      );
+      res.json({ success: true });
+    } catch (e) {
+      res.status(500).json({ error: "Internal Server Error" });
+    }
   });
 
   // Generic CRUD generator for simple tables
   const createCrudRoutes = (tableName: string) => {
-    app.get(`/api/${tableName}`, (req, res) => {
-      let query = `SELECT * FROM ${tableName}`;
-      if (tableName === 'certifications') {
-        query += ` ORDER BY sort_order ASC`;
+    app.get(`/api/${tableName}`, async (req, res) => {
+      try {
+        let query = `SELECT * FROM ${tableName}`;
+        if (tableName === 'certifications') {
+          query += ` ORDER BY sort_order ASC`;
+        }
+        const result = await pool.query(query);
+        res.json(result.rows);
+      } catch (e) {
+        res.status(500).json({ error: "Internal Server Error" });
       }
-      const items = db.prepare(query).all();
-      res.json(items);
     });
 
-    app.post(`/api/${tableName}`, adminAuth, (req, res) => {
-      const keys = Object.keys(req.body);
-      const values = Object.values(req.body);
-      
-      if (tableName === 'certifications' && !keys.includes('sort_order')) {
-        const maxOrder = db.prepare(`SELECT MAX(sort_order) as max FROM certifications`).get() as { max: number };
-        keys.push('sort_order');
-        values.push((maxOrder.max || 0) + 1);
+    app.post(`/api/${tableName}`, adminAuth, async (req, res) => {
+      try {
+        const keys = Object.keys(req.body);
+        const values = Object.values(req.body);
+        
+        if (tableName === 'certifications' && !keys.includes('sort_order')) {
+          const maxOrderRes = await pool.query(`SELECT MAX(sort_order) as max FROM certifications`);
+          const maxOrder = maxOrderRes.rows[0].max;
+          keys.push('sort_order');
+          values.push((maxOrder || 0) + 1);
+        }
+
+        const placeholders = keys.map((_, i) => `$${i + 1}`).join(", ");
+        const result = await pool.query(
+          `INSERT INTO ${tableName} (${keys.join(", ")}) VALUES (${placeholders}) RETURNING *`,
+          values
+        );
+        res.json(result.rows[0]);
+      } catch (e) {
+        res.status(500).json({ error: "Internal Server Error" });
       }
-
-      const placeholders = keys.map(() => "?").join(", ");
-      const stmt = db.prepare(
-        `INSERT INTO ${tableName} (${keys.join(", ")}) VALUES (${placeholders})`,
-      );
-      const info = stmt.run(...values);
-      res.json({ id: info.lastInsertRowid, ...req.body });
     });
 
-    app.put(`/api/${tableName}/:id`, adminAuth, (req, res) => {
-      const id = req.params.id;
-      const keys = Object.keys(req.body);
-      const values = Object.values(req.body);
-      const setClause = keys.map((k) => `${k} = ?`).join(", ");
-      const stmt = db.prepare(
-        `UPDATE ${tableName} SET ${setClause} WHERE id = ?`,
-      );
-      stmt.run(...values, id);
-      res.json({ id, ...req.body });
+    app.put(`/api/${tableName}/:id`, adminAuth, async (req, res) => {
+      try {
+        const id = req.params.id;
+        const keys = Object.keys(req.body);
+        const values = Object.values(req.body);
+        const setClause = keys.map((k, i) => `${k} = $${i + 1}`).join(", ");
+        const result = await pool.query(
+          `UPDATE ${tableName} SET ${setClause} WHERE id = $${keys.length + 1} RETURNING *`,
+          [...values, id]
+        );
+        res.json(result.rows[0]);
+      } catch (e) {
+        res.status(500).json({ error: "Internal Server Error" });
+      }
     });
 
-    app.delete(`/api/${tableName}/:id`, adminAuth, (req, res) => {
-      const id = req.params.id;
-      db.prepare(`DELETE FROM ${tableName} WHERE id = ?`).run(id);
-      res.json({ success: true });
+    app.delete(`/api/${tableName}/:id`, adminAuth, async (req, res) => {
+      try {
+        const id = req.params.id;
+        await pool.query(`DELETE FROM ${tableName} WHERE id = $1`, [id]);
+        res.json({ success: true });
+      } catch (e) {
+        res.status(500).json({ error: "Internal Server Error" });
+      }
     });
   };
 
@@ -93,21 +120,26 @@ async function startServer() {
   createCrudRoutes("positions");
   createCrudRoutes("memberships");
 
-  app.put('/api/certifications/reorder', adminAuth, (req, res) => {
+  app.put('/api/certifications/reorder', adminAuth, async (req, res) => {
     const { orderedIds } = req.body;
     if (!Array.isArray(orderedIds)) {
       return res.status(400).json({ error: 'orderedIds must be an array' });
     }
     
-    const stmt = db.prepare(`UPDATE certifications SET sort_order = ? WHERE id = ?`);
-    const transaction = db.transaction((ids: number[]) => {
-      ids.forEach((id, index) => {
-        stmt.run(index, id);
-      });
-    });
-    
-    transaction(orderedIds);
-    res.json({ success: true });
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (let i = 0; i < orderedIds.length; i++) {
+        await client.query(`UPDATE certifications SET sort_order = $1 WHERE id = $2`, [i, orderedIds[i]]);
+      }
+      await client.query('COMMIT');
+      res.json({ success: true });
+    } catch (e) {
+      await client.query('ROLLBACK');
+      res.status(500).json({ error: "Internal Server Error" });
+    } finally {
+      client.release();
+    }
   });
 
   // Vite middleware for development
