@@ -1,0 +1,5 @@
+{
+  "name": "Student Portfolio",
+  "description": "A student portfolio with an admin panel to manage profile, education, work history, projects, certifications, positions, and memberships.",
+  "requestFramePermissions": []
+}
